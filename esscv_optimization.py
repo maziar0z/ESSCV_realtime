@@ -8,7 +8,11 @@ simulation, all because of the road setting:
   * free-flow speed is the approach's speed limit (ff_spd from the OBU message), not a constant;
   * no leader: no min/max spacing constraints. Far from the signal and after it, the car cruises toward
     the speed limit (the simulation's no-leader cruise constraint); within `border` metres of the stop bar
-    the SPaT speed window applies.
+    the SPaT speed window applies;
+  * on a green the car can make (current green, not "can't make", no stop required) the same cruise lower
+    bound also applies near the signal (added 2026-12-02). Without it the energy objective, which has no
+    progress term, slowed the car on 54 of 156 such ticks on 2026-11-19 (e.g. 34 -> 28 mph at the bar with
+    83 s of green left on a 55 mph road).
 Positions use the simulation's convention: x grows along the road and the stop bar is at D_SIG, so
 x = D_SIG - pos_ego where pos_ego is the OBU distance to the stop bar.
 """
@@ -131,11 +135,19 @@ class Optimizer:
         consacc1 = [0] * self.horizon
         consacc2 = [0] * self.horizon
         consred = []   # stay before the stop bar while the light is not green (added for the road test)
+        consgo = []    # cruise lower bound on a green the car can make (added 2026-12-02)
         # In SUMO the simulator itself stopped cars at red; on the road the MPC must. Enforced only if the car
         # can still stop comfortably (otherwise, e.g. at yellow onset in the dilemma zone, it goes through).
         dist0 = self.d_sig - Posi_eco
         enforce_red = must_stop(dist0, Speed_eco, self.freev, timeline)
         stop_limit = max(self.d_sig - RED_MARGIN, Posi_eco)   # already inside the margin: do not move further
+        # the current green, if the car can make it (decided once per solve: SLSQP needs a fixed number of
+        # constraints, so this can't depend on the planned trajectory)
+        green_end0 = None
+        if timeline is not None and timeline.is_green(0) and not enforce_red:
+            ge = timeline.green_end(0)
+            makeable = (not timeline.cant_make) if timeline.cant_make is not None else dist0 / max(ge, EPS) <= self.freev + 0.1
+            green_end0 = ge if makeable else None
 
         for i in range(0, self.horizon):
             positioneco[i+1] = positioneco[i] + V_eco[i]*self.dt + 0.5 * Acc_eco[i] * self.dt**2
@@ -157,6 +169,9 @@ class Optimizer:
                     cant_make = timeline.cant_make   # current green: caller's decision (with hysteresis)
                 else:
                     cant_make = spat_spd > self.freev + 0.1
+                if green_end0 is not None and t < green_end0:
+                    # the current green and the car can make it: don't slow down; cruise toward the speed limit
+                    consgo.append(V_eco[i+1] - min(self.freev-2, Speed_eco + 0.7*self.max_acc*self.dt*(i+1)))
                 if cant_make: # cannot make it: wait for the next green
                     g_start, g_end = timeline.next_green(t)
                     spat_spd_low = dist / (g_end - SAFE_RANGE - t)   # arrive before that green ends
@@ -185,7 +200,7 @@ class Optimizer:
                 consred.append(stop_limit - positioneco[i+1])
 
         if timeline is not None and (self.d_sig - border) <= Posi_eco <= self.d_sig:   # approaching the signal
-            return np.concatenate((conssignal1, conssignal2, consspd, consspd3, consacc1, consacc2, consred))
+            return np.concatenate((conssignal1, conssignal2, consspd, consspd3, consacc1, consacc2, consred, consgo))
         if consred:   # far from the signal but already inside the red-light stopping range
             return np.concatenate((consspd, consspd3, consacc1, consacc2, consred))
         # far from the signal, after it, or no SPaT: cruise toward the speed limit

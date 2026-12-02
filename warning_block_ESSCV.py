@@ -8,10 +8,16 @@ Every 1 s:
   2. MPC acceleration 1 s ahead -> target speed via the calibrated IDM (esscv_driver_model.py)
      (only with fresh SPaT from the current intersection, within 500 m; otherwise 'no advice', MPC skipped)
   3. send {target speed or None, current speed} for display, log the row
-  4. every 10 s: recalibrate the IDM on this run's data and blend 50/50 (as RLRWS does)
+  4. every 10 s, if there are new usable ticks: refit the driver's IDM a on this run's data and move half way
+     to it (at most 20 % per update); a is saved per driver in driver_params/<driver>.json and the next run
+     of the same driver starts from it
 A failure in one tick is logged and the loop continues with the next tick.
+
+usage: python warning_block_ESSCV.py [driver_id]     (driver_id names the run and the saved IDM parameters)
 """
 import os
+import sys
+import json
 import math
 import time
 import socket
@@ -26,7 +32,7 @@ from cav_data import *
 import esscv_optimization as eo
 import esscv_driver_model as dm
 
-TEST_NAME = "esscv_test"
+TEST_NAME = sys.argv[1] if len(sys.argv) > 1 else "esscv_test"   # driver ID: run name + saved IDM parameters
 CALIBRATION_INTERVAL = 10       # s
 SPAT_MAX_AGE = 2.0              # s: older SPaT (stopped arriving / out of RSU range) is not used
 CANT_MAKE_HYSTERESIS = 1.0      # m/s: "can't make the green" only flips when clearly on the other side
@@ -39,6 +45,7 @@ Run_data_dir = os.path.join("run_data", f"{safe_test_name}_{datetime.datetime.no
 os.makedirs(Run_data_dir, exist_ok=True)
 Record_data = os.path.join(Run_data_dir, "record_data.csv")
 IDM_params_file = os.path.join(Run_data_dir, "idm_params_log.csv")
+Driver_params_file = os.path.join("driver_params", f"{safe_test_name}.json")   # this driver's a, across runs
 
 HOST_REC = ""
 PORT_REC = 10889
@@ -60,7 +67,39 @@ last_time = current_time
 last_calibration_time = time.time()
 newestData_msg = None
 
-idm_params = dict(dm.INIT_PARAMS)
+def load_driver_params(path):
+    """The driver's calibrated a from earlier runs (T and s0 stay at their fixed values); defaults otherwise."""
+    params = dict(dm.INIT_PARAMS)
+    try:
+        with open(path) as f:
+            a = float(json.load(f)["a"])
+        if math.isfinite(a):
+            params["a"] = float(np.clip(a, *dm.BOUNDS["a"]))
+            print(f"[IDM] driver '{safe_test_name}': starting from saved a={params['a']:.3f} ({path})")
+    except FileNotFoundError:
+        print(f"[IDM] driver '{safe_test_name}': no saved parameters, starting from a={params['a']:.2f}")
+    except Exception:
+        print(f"[IDM] could not read {path}, starting from defaults:")
+        traceback.print_exc()
+    return params
+
+
+def save_driver_params(path, params, n_rows):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({**params, "updated": datetime.datetime.now().isoformat(timespec="seconds"),
+                       "run": os.path.basename(Run_data_dir), "calibration_ticks": int(n_rows)}, f, indent=1)
+        os.replace(tmp, path)
+    except Exception:
+        print(f"[IDM] could not save {path}:")
+        traceback.print_exc()
+
+
+idm_params = load_driver_params(Driver_params_file)
+a_run_start = idm_params["a"]  # prior for this run's fit
+cal_rows_used = 0              # usable calibration ticks at the last update (update only when there are new ones)
 J_final = None
 plan = eo.initial_guess()      # last MPC plan (accelerations, 0.5 s steps)
 prev_acc = 0.0                 # car's acceleration over the last tick (jerk term)
@@ -112,7 +151,7 @@ def signal_info(msg_data):
 
 def run_tick(data_orig, msg_data):
     global plan, prev_acc, spd_prev, prev_tick, idm_params, J_final, last_calibration_time
-    global cant_make_prev, cant_make_key
+    global cant_make_prev, cant_make_key, cal_rows_used
     predicted_tl_state = data_orig.predicted_tl_state
     pos_ego = float(data_orig.pos_ego)
     spd_ego = float(data_orig.spd_ego)
@@ -159,12 +198,14 @@ def run_tick(data_orig, msg_data):
     desired_acc = float(np.clip(plan[2], eo.MAX_DEC * 0.7, eo.MAX_ACC * 0.7))
 
     # 2. target speed (no advice -> None; 0 for the passer stop case; else IDM inversion,
-    #    capped by the MPC's stopping plan before a red, floored by its plan when restarting)
+    #    capped by the MPC's stopping plan before a red, floored by its plan when restarting or by a gentle
+    #    'go' on a green the car can make, never more than 10 mph below the speed unless it must stop)
     must_stop = advice_ok and eo.must_stop(pos_ego, spd_ego, ff_spd, timeline)
     stop_speed = eo.stop_speed(pos_ego, spd_ego, plan) if must_stop else None
     restart_speed = eo.planned_speed(spd_ego, plan, dm.RESTART_AHEAD) if advice_ok else None
+    green_go = bool(advice_ok and status == "green" and not must_stop and not cant_make)
     target, display_source = dm.display_target(desired_acc, spd_ego, pos_ego, red_now, ff_spd, idm_params,
-                                               advice_ok, stop_speed, restart_speed)
+                                               advice_ok, stop_speed, restart_speed, green_go)
     if target is not None and not math.isfinite(target):
         target, display_source = None, "none"
 
@@ -195,28 +236,36 @@ def run_tick(data_orig, msg_data):
         "desired_acc": desired_acc, "must_stop": must_stop, "stop_speed": stop_speed,
         "restart_speed": restart_speed,
         "target_speed_mps": target_mps, "target_speed_mph": target_mps * MPS_TO_MPH,
-        "display_source": display_source,
+        "display_source": display_source, "green_go": green_go,
         "idm_a": idm_params["a"], "idm_T": idm_params["T"], "idm_s0": idm_params["s0"],
     }
     append_csv_row(Record_data, row)
 
-    # 4. recalibrate every 10 s, blend 50/50
+    # 4. every 10 s, if there are new usable ticks: refit a, move half way to it (max 20 %), save for this driver
     now = time.time()
     if now - last_calibration_time >= CALIBRATION_INTERVAL:
         last_calibration_time = now
+        n_rows, a_fit, updated = 0, None, False
         try:
             rows = dm.load_calibration_rows(Record_data)
-            if rows is not None and len(rows[0]) >= MIN_CALIBRATION_ROWS:
-                new, J_final = dm.calibrate(rows, idm_params)
-                idm_params = {k: 0.5 * idm_params[k] + 0.5 * new[k] for k in idm_params}
-                print(f"[IDM] calibrated on {len(rows[0])} rows: a={idm_params['a']:.3f} "
-                      f"T={idm_params['T']:.3f} s0={idm_params['s0']:.2f} (J={J_final:.4f})")
+            n_rows = 0 if rows is None else len(rows[0])
+            if n_rows < MIN_CALIBRATION_ROWS:
+                print(f"[IDM] {n_rows} usable ticks, need {MIN_CALIBRATION_ROWS}: a={idm_params['a']:.3f} kept")
+            elif n_rows <= cal_rows_used:
+                print(f"[IDM] no new usable ticks: a={idm_params['a']:.3f} kept")
             else:
-                print("[IDM] Not enough data yet.")
+                fitted, J_final = dm.calibrate(rows, idm_params, a_prior=a_run_start)
+                a_fit = fitted["a"]
+                idm_params = dm.update_params(idm_params, fitted)
+                cal_rows_used, updated = n_rows, True
+                save_driver_params(Driver_params_file, idm_params, n_rows)
+                print(f"[IDM] calibrated on {n_rows} ticks: fit a={a_fit:.3f} -> a={idm_params['a']:.3f} "
+                      f"(J={J_final:.4f})")
         except Exception:
             print("[IDM] Calibration error:")
             traceback.print_exc()
-        append_csv_row(IDM_params_file, {"timestamp": current_time, **idm_params, "J_final": J_final})
+        append_csv_row(IDM_params_file, {"timestamp": current_time, **idm_params, "J_final": J_final,
+                                         "a_fit": a_fit, "calibration_ticks": n_rows, "updated": updated})
 
 
 while True:

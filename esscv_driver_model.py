@@ -7,21 +7,33 @@ Display (same rules as the simulation's MPCIDM maincontrol_plotter.py, no leader
     distance to the stop bar; within 80 m of the stop bar s* = MINGAP + 1.
   * target v0 = v * (1 - acc_mpc/a - (s*/s)^2)^(-1/4); if that has no solution or the car is at standstill,
     target = v + acc_mpc*dt (simulation's fallback).
+  * a is always the driver's calibrated a. The simulation's rule that raised a to ACCEL_RATE when the gap is
+    large (s*/s < 0.2) is dropped (2026-12-02): with no leader it applied far from every red and overrode the
+    calibrated a on 23 % of the IDM ticks of 2026-11-19.
   * target above the speed limit -> show the current speed (the simulation's "Driver_acc = 0" rule).
   * after the stop bar -> show the speed limit (the simulation accelerates back to free flow at 2 m/s^2).
 
-Calibration (road test has no leader, so the simulation's spacing fit does not apply): fit a and T so that
-the IDM, driven by the target speed that was *shown* and integrated over each 1 s tick, reproduces the
-driver's measured speed at the next tick. Integrating matters: at 1 Hz a responsive driver closes much of the
-gap to the shown speed within the tick, so fitting the IDM's instantaneous acceleration to the tick-average
-acceleration underestimates a (by up to 2x in tests) and leaves T at its bound. Least squares with bounds
-(scipy L-BFGS-B), on consecutive ticks (<= 1.5 s apart) within 500 m of the stop bar with v > 1 m/s, using
-only ticks whose shown target came from the IDM inversion. s0 stays fixed: with no leader it only acts very
-close to a red stop bar (where s* is fixed within 80 m), so the data cannot identify it.
+Calibration (road test has no leader, so the simulation's spacing fit does not apply): fit a so that the
+IDM, driven by the target speed that was *shown* and integrated over each 1 s tick, reproduces the driver's
+measured speed at the next tick. Integrating matters: at 1 Hz a responsive driver closes much of the gap to
+the shown speed within the tick, so fitting the IDM's instantaneous acceleration to the tick-average
+acceleration underestimates a. Bounded least squares on consecutive ticks (<= 1.5 s apart) within 500 m of
+the stop bar with v > 1 m/s, using only ticks whose shown target came from the IDM inversion, with fresh
+SPaT, a target that asked for a real change, and a new OBU message at both ends of the tick.
+Only a is calibrated. T and s0 stay fixed: with no leader they only act through the stop-bar gap on a red,
+and on the road (2026-11-19) the fit error changed by < 2 % over the whole T range, so T drifted to a bound
+on noise. The live update (update_params) moves a gradually: only when there are new ticks, half way to the
+fit, at most CAL_STEP_MAX per update; the driver's a is kept across restarts by warning_block_ESSCV.py.
+
+Display rules added after the 2026-11-19 road test:
+  * the shown speed never drops more than MAX_DROP below the current speed unless a stop is required (with a
+    weak follower's low a, a gentle MPC slow-down inverts to a big speed drop);
+  * on a green the car can make, when slow or stopped, the display shows at least a gentle 'go' speed (the
+    MPC can be content to stay stopped when the green lasts beyond its 10 s horizon).
 """
 import numpy as np
 import pandas as pd
-from scipy.optimize import minimize
+from scipy.optimize import minimize_scalar
 
 DELTA = 4
 MAX_GAP = 80.0
@@ -35,12 +47,19 @@ RESTART_AHEAD = 3.0     # s: the floor is the MPC's planned speed this far ahead
 
 # initial IDM parameters (simulation IDM_Param: a=1.61, s0=4, T=2.5 capped at 1.5 in the simulation)
 INIT_PARAMS = {"a": 1.61, "T": 1.5, "s0": 4.0}
-BOUNDS = {"a": (0.4, 4.5), "T": (0.5, 2.0)}   # same as RLRWS; s0 is not calibrated (fixed at 4 m)
+BOUNDS = {"a": (0.3, 4.5)}   # only a is calibrated; T and s0 are fixed (not identifiable without a leader)
 CAL_SUBSTEPS = 10       # integration substeps per tick in the calibration
 CAL_ACC_LIMITS = (-4.5, 3.0)
 MIN_TARGET_CHANGE = 2.0 / 2.23694   # m/s: calibrate only on ticks whose target differed from the speed by >= 2 mph
-PRIOR_TICKS = 20        # the prior toward INIT_PARAMS weighs as much as this many ticks ...
-PRIOR_SCALE = 0.005     # ... each with this squared speed error ((m/s)^2) per 100 % parameter deviation (light: data dominates)
+PRIOR_TICKS = 20        # the prior toward the run's starting a weighs as much as this many ticks ...
+PRIOR_SCALE = 0.005     # ... each with this squared speed error ((m/s)^2) per 100 % deviation of a (light: data dominates)
+CAL_BLEND = 0.5         # live update: move this fraction of the way to the fit ...
+CAL_STEP_MAX = 0.2      # ... but at most +-20 % per update
+
+# display
+MAX_DROP = 10.0 / 2.23694   # m/s: shown speed at most 10 mph below the current speed unless a stop is required
+GO_ACC = 1.0                # m/s^2: green-start floor = speed + GO_ACC * RESTART_AHEAD (3 m/s ~ 7 mph from a stop)
+IDM_SOURCES = ("idm", "idm_cap")   # display sources whose value came from the IDM inversion
 
 
 def gap_to_use(pos_ego, red_now):
@@ -58,8 +77,6 @@ def target_speed(acc_mpc, spd, pos_ego, red_now, freev, params):
     a, T, s0 = params["a"], params["T"], params["s0"]
     spacing = gap_to_use(pos_ego, red_now)
     s_star = s0 + max(0.0, spd * T)
-    if s_star / spacing < 0.2:     # adjust a if spacing is high and a is low
-        a = max(a, ACCEL_RATE)
     if abs(pos_ego) <= NEAR_SIGNAL:
         s_star = MINGAP + 1
     bracket = 1 - acc_mpc / a - (s_star / spacing) ** 2
@@ -77,7 +94,8 @@ def passer(pos_ego, spd_ego, red_now):
     return 0 <= pos_ego <= 60 and spd_ego <= 4 and red_now
 
 
-def display_target(acc_mpc, spd, pos_ego, red_now, freev, params, advice_ok, stop_speed=None, restart_speed=None):
+def display_target(acc_mpc, spd, pos_ego, red_now, freev, params, advice_ok, stop_speed=None, restart_speed=None,
+                   green_go=False):
     """Target speed (m/s) for the display, including the no-advice and stop-at-red cases.
     advice_ok: approaching a signal within range with fresh SPaT from the right intersection. Otherwise
     there is nothing to advise and the display shows a neutral 'no advice' (target None), never a speed
@@ -87,17 +105,27 @@ def display_target(acc_mpc, spd, pos_ego, red_now, freev, params, advice_ok, sto
     restart_speed: the MPC's planned speed ~3 s ahead. When the car is slow and the MPC wants to accelerate,
     the display shows at least that, because the inversion (target proportional to the current speed) can
     only suggest a few mph more than the current speed when starting from (near) standstill.
+    green_go: the light is green, the car can make it and no stop is required. When slow, the display then
+    shows at least speed + GO_ACC * RESTART_AHEAD even if the MPC plans to stay (it can, when the green lasts
+    beyond its horizon: on 2026-11-19 it showed '0' for 5 s on a fresh green).
     Returns (target, source); source says which rule set the value ("none", "passer", "stop", "restart",
-    "idm"). Only "idm" rows are used for calibration: the others are not IDM-inversion outputs."""
+    "idm", or "idm_cap" when the IDM value was limited to MAX_DROP below the current speed). Only IDM_SOURCES
+    rows are used for calibration: the others are not IDM-inversion outputs."""
     if pos_ego < 0 or not advice_ok:
         return None, "none"
     if passer(pos_ego, spd, red_now):
         return 0.0, "passer"
     target = target_speed(acc_mpc, spd, pos_ego, red_now, freev, params)
-    if stop_speed is not None:   # must stop: never more than the stopping speed, no restart floor
+    if stop_speed is not None:   # must stop: never more than the stopping speed, no restart floor, no drop cap
         return (stop_speed, "stop") if stop_speed < target else (target, "idm")
-    if restart_speed is not None and spd < RESTART_SPEED and acc_mpc > 0 and restart_speed > target:
-        return min(restart_speed, freev), "restart"
+    if spd < RESTART_SPEED:
+        floor = restart_speed if (restart_speed is not None and acc_mpc > 0) else None
+        if green_go:
+            floor = max(floor or 0.0, spd + GO_ACC * RESTART_AHEAD)
+        if floor is not None and floor > target:
+            return min(floor, freev), "restart"
+    if target < spd - MAX_DROP:
+        return spd - MAX_DROP, "idm_cap"
     return target, "idm"
 
 
@@ -116,7 +144,7 @@ def load_calibration_rows(csv_path):
     need = {"timestamp", "spd_ego", "pos_ego", "target_speed_mps", "red_now"}
     if df.empty or not need.issubset(df.columns):
         return None
-    idm_shown = df["display_source"].eq("idm") if "display_source" in df else pd.Series(True, index=df.index)
+    idm_shown = df["display_source"].isin(IDM_SOURCES) if "display_source" in df else pd.Series(True, index=df.index)
     # only ticks the driver had a reason to follow: fresh SPaT from the right intersection, and a target that
     # asked for a real change (on the road, ticks with stale/uninformative advice taught it 'unresponsive')
     fresh = df["spat_fresh"].astype(str).str.lower().eq("true") if "spat_fresh" in df else pd.Series(True, index=df.index)
@@ -128,6 +156,11 @@ def load_calibration_rows(csv_path):
         t = pd.to_datetime(df["timestamp"], errors="coerce")
     dt = t.diff().dt.total_seconds()
     valid = (dt > 0) & (dt <= 1.5)   # consecutive ticks only (calibration rows are not contiguous otherwise)
+    # a new OBU message at both ends of the tick: the OBU feed sometimes repeats the whole message (position and
+    # speed) for a few s and then catches up (2026-11-19: 12-24 % of moving ticks), which looks like
+    # 'no response, then a jump'
+    repeated = (df["spd_ego"].diff() == 0) & (df["pos_ego"].diff() == 0)
+    valid = valid & ~repeated & ~repeated.shift(1, fill_value=False)
     # the driver responds over (t-1, t] to what was shown at t-1, starting from the state at t-1
     prev = df.shift(1)
     m = (valid & (prev["pos_ego"] >= 0) & (prev["pos_ego"] <= CON_RANGE) & (prev["spd_ego"] > 1)
@@ -149,16 +182,26 @@ def integrate_ticks(params, spd, v0_shown, pos, red, dt, n=CAL_SUBSTEPS):
     return v
 
 
-def calibrate(rows, params):
-    """Least-squares fit of (a, T) to the measured speed at the next tick, integrating the IDM over each tick;
-    s0 is kept as is. A prior pulls (a, T) toward INIT_PARAMS with the weight of PRIOR_TICKS ticks, so few or
-    noisy ticks can't drag the parameters to their bounds; with many informative ticks the data dominates.
-    Returns (new params dict, J = mean squared speed error, (m/s)^2, without the prior term)."""
+def calibrate(rows, params, a_prior=None):
+    """Bounded least-squares fit of a to the measured speed at the next tick, integrating the IDM over each
+    tick; T and s0 are kept as in params. A prior pulls a toward a_prior (the driver's a at the start of the
+    run; INIT_PARAMS a if None) with the weight of PRIOR_TICKS ticks, so few or noisy ticks can't drag it to a
+    bound; with many informative ticks the data dominates.
+    Returns (params with the fitted a, J = mean squared speed error, (m/s)^2, without the prior term)."""
     spd, v0_shown, pos, red, v_next, dt = rows
-    s0 = params["s0"]
-    a0, T0 = INIT_PARAMS["a"], INIT_PARAMS["T"]
+    T, s0 = params["T"], params["s0"]
+    a0 = INIT_PARAMS["a"] if a_prior is None else a_prior
     w = PRIOR_TICKS / len(spd)
-    fit = lambda x: float(np.mean((integrate_ticks([x[0], x[1], s0], spd, v0_shown, pos, red, dt) - v_next) ** 2))
-    J = lambda x: fit(x) + w * PRIOR_SCALE * (((x[0] - a0) / a0) ** 2 + ((x[1] - T0) / T0) ** 2)
-    res = minimize(J, [params["a"], params["T"]], method="L-BFGS-B", bounds=[BOUNDS["a"], BOUNDS["T"]])
-    return {"a": float(res.x[0]), "T": float(res.x[1]), "s0": s0}, fit(res.x)
+    fit = lambda a: float(np.mean((integrate_ticks([a, T, s0], spd, v0_shown, pos, red, dt) - v_next) ** 2))
+    J = lambda a: fit(a) + w * PRIOR_SCALE * ((a - a0) / a0) ** 2
+    res = minimize_scalar(J, bounds=BOUNDS["a"], method="bounded", options={"xatol": 1e-3})
+    return {"a": float(res.x), "T": T, "s0": s0}, fit(res.x)
+
+
+def update_params(params, fitted):
+    """Live update of a: CAL_BLEND of the way from the current a to the fitted one, at most CAL_STEP_MAX
+    (relative) per update, within BOUNDS. T and s0 are unchanged."""
+    a = params["a"]
+    step = CAL_BLEND * (fitted["a"] - a)
+    step = float(np.clip(step, -CAL_STEP_MAX * a, CAL_STEP_MAX * a))
+    return {**params, "a": float(np.clip(a + step, *BOUNDS["a"]))}
