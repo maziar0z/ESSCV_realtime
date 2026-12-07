@@ -36,7 +36,7 @@ RED_MARGIN = 1.0       # m: stop this far before the stop bar
 EPS = 1e-5
 RED_HEDGE = 5.0        # s: on a red/yellow, plan to reach the bar no later than green start + SAFE_RANGE + this
 PROGRESS_MIN = 2.0     # m/s: a red-progress floor below this is not applied (e.g. on a long red)
-PROGRESS_DIST = 100.0  # m: the red-progress floor applies only this far or farther from the stop bar
+PROGRESS_DIST = 150.0  # m: the red-progress floor applies only this far or farther from the stop bar
 TIME_BUDGET = 0.6      # s: stop an MPC solve that takes longer and keep the previous plan (1 Hz loop)
 MAX_ITER = 100         # SLSQP iteration cap
 
