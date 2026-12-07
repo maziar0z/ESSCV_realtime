@@ -9,6 +9,10 @@ simulation, all because of the road setting:
   * no leader: no min/max spacing constraints. Far from the signal and after it, the car cruises toward
     the speed limit (the simulation's no-leader cruise constraint); within `border` metres of the stop bar
     the SPaT speed window applies;
+  * on a red or yellow, the plan may not reach the stop bar later than RED_HEDGE s after the green start
+    (+ SAFE_RANGE) (added 2026-12-06). Without it the energy objective, with no progress term and no cruise
+    bound on a red, planned arrivals 10+ s after the green started (e.g. 47 -> 24 mph with 10 s of red left
+    at 500 m on 2026-12-03, where a driver without guidance would not have stopped);
   * on a green the car can make (current green, not "can't make", no stop required) the same cruise lower
     bound also applies near the signal (added 2026-12-02). Without it the energy objective, which has no
     progress term, slowed the car on 54 of 156 such ticks on 2026-11-19 (e.g. 34 -> 28 mph at the bar with
@@ -30,6 +34,9 @@ SAFE_RANGE = 1.0       # arrive no earlier than green start + 1 s (and no later 
 STOP_DEC = 3.0         # m/s^2: red/yellow stop-bar constraint only if the car can stop at this deceleration
 RED_MARGIN = 1.0       # m: stop this far before the stop bar
 EPS = 1e-5
+RED_HEDGE = 5.0        # s: on a red/yellow, plan to reach the bar no later than green start + SAFE_RANGE + this
+PROGRESS_MIN = 2.0     # m/s: a red-progress floor below this is not applied (e.g. on a long red)
+PROGRESS_DIST = 100.0  # m: the red-progress floor applies only this far or farther from the stop bar
 TIME_BUDGET = 0.6      # s: stop an MPC solve that takes longer and keep the previous plan (1 Hz loop)
 MAX_ITER = 100         # SLSQP iteration cap
 
@@ -143,6 +150,17 @@ class Optimizer:
         stop_limit = max(self.d_sig - RED_MARGIN, Posi_eco)   # already inside the margin: do not move further
         # the current green, if the car can make it (decided once per solve: SLSQP needs a fixed number of
         # constraints, so this can't depend on the planned trajectory)
+        # red/yellow now: the average speed that reaches the bar RED_HEDGE s after the window opens (green start +
+        # SAFE_RANGE), from the current state. It raises the plan's minimum speed (consspd) on the red steps: a plain
+        # speed floor, linear in the plan, so it can't fight the stop-bar constraint (driving at it never reaches the
+        # bar before the green). Only far from the bar (PROGRESS_DIST): near it the stop-bar planning is unchanged
+        # (with the floor there, a display-only driver crossed 2 s early when a red outlasted its minEndTime).
+        prog_floor = 0.0
+        if timeline is not None and not timeline.is_green(0) and dist0 >= PROGRESS_DIST:
+            g_start0 = timeline.next_green(0)[0]
+            prog_floor = dist0 / (g_start0 + SAFE_RANGE + RED_HEDGE)
+            if prog_floor < PROGRESS_MIN:
+                prog_floor = 0.0
         green_end0 = None
         if timeline is not None and timeline.is_green(0) and not enforce_red:
             ge = timeline.green_end(0)
@@ -154,6 +172,7 @@ class Optimizer:
             V_eco[i+1] = V_eco[i] + Acc_eco[i]*self.dt
             t = i*self.dt
             dist = self.d_sig - positioneco[i]
+            v_floor = -0.01   # minimum speed (consspd)
 
             if timeline is not None and timeline.is_green(t):   # green now (at step i)
                 time_this = timeline.green_end(t) - t   # time left in this green
@@ -178,6 +197,8 @@ class Optimizer:
                     spat_spd_up = dist / (g_start + SAFE_RANGE - t)  # and not before it starts (+1 s)
             elif timeline is not None:   # red or yellow now
                 g_start, g_end = timeline.next_green(t)
+                if prog_floor > 0:   # progress floor, never above the cruise bound (limit - 2, reached at 0.7 max_acc)
+                    v_floor = min(prog_floor, self.freev - 2, Speed_eco + 0.7*self.max_acc*self.dt*(i+1))
                 spat_spd_low = dist / (g_end - SAFE_RANGE - t)
                 spat_spd_up = dist / (g_start + SAFE_RANGE - t)
                 if spat_spd_up > self.freev:
@@ -189,7 +210,7 @@ class Optimizer:
 
             spat_spd_up = max(V_eco[i], spat_spd_up)
 
-            consspd[i] = V_eco[i+1] - (-0.01)
+            consspd[i] = V_eco[i+1] - v_floor
             consspd3[i] = (self.freev + 0.1) - V_eco[i+1]
             consspd5[i] = V_eco[i+1] - min(self.freev-2, Speed_eco + 0.7*self.max_acc*self.dt*(i+1))
             conssignal1[i] = V_eco[i+1] - spat_spd_low
